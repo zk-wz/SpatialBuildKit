@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Build a project on Docker, or use exactly the same producer on a provisioned Linux machine."""
+import argparse
+from hashlib import file_digest
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from urllib.parse import quote
+
+sys.dont_write_bytecode = True
+import containers as engine
+
+KIT = engine.KIT
+ROOT = Path.cwd()
+OUTPUT = ROOT / 'tmp/sbk'
+GUEST = Path('/state/output')
+SCRIPT = 'scripts/spatial-build.sh'
+
+
+def gh(*args):
+    return subprocess.check_output(['gh', *args], text=True)
+
+
+def download(repo, tag, dest):
+    # The release API digest is independent of the adjacent provenance manifest.
+    release = json.loads(gh('api', f'repos/{repo}/releases/tags/{quote(tag, safe="")}'))
+    for name in ('prebuilt.json', 'prebuilt.tar.gz'):
+        item = next((a for a in release['assets'] if a['name'] == name), None)
+        if not item or not item.get('digest'):
+            raise SystemExit(f'Missing GitHub Release asset or digest: {repo}@{tag}/{name}')
+        gh('release', 'download', tag, '--repo', repo, '--pattern', name, '--dir', dest)
+        with (dest / name).open('rb') as data:
+            if 'sha256:' + file_digest(data, 'sha256').hexdigest() != item['digest']:
+                raise SystemExit(f'GitHub Release SHA-256 mismatch: {name}')
+
+
+def local(*args):
+    subprocess.run(args, check=True)
+
+
+def local_environment():
+    if not sys.platform.startswith('linux'):
+        raise SystemExit('Use Docker outside Linux amd64.')
+    home = Path(os.getenv('SBK_LOCAL_HOME', '~/.local/share/spatialbuildkit')).expanduser().resolve()
+    os.environ['SBK_LOCAL_HOME'] = str(home)
+    sdk = os.environ.setdefault('ANDROID_HOME', os.getenv('ANDROID_SDK_ROOT', str(home / 'android-sdk')))
+    os.environ.setdefault('ANDROID_SDK_ROOT', sdk)
+    os.environ.setdefault('ANDROID_NDK_HOME', os.getenv('ANDROID_NDK_ROOT', f'{sdk}/ndk/30.0.16248370'))
+    cargo = os.environ.setdefault('CARGO_HOME', str(home / 'cargo'))
+    os.environ.setdefault('RUSTUP_HOME', str(home / 'rustup'))
+    os.environ.setdefault('RUSTUP_TOOLCHAIN', '1.100.1')
+    os.environ['PATH'] = os.pathsep.join([f'{home}/python/bin', f'{home}/zig-0.17.1', f'{cargo}/bin', os.environ['PATH']])
+    if not os.getenv('JAVA_HOME') and (javac := shutil.which('javac')):
+        os.environ['JAVA_HOME'] = str(Path(javac).resolve().parents[1])
+
+
+def config():
+    with (ROOT / 'spatial-build.toml').open('rb') as source:
+        return tomllib.load(source)
+
+
+def inputs(project, builder, local_mode):
+    for entry in project.get('asset', []):
+        name, digest = entry['name'], entry['sha256']
+        if Path(name).name != name or name in ('', '..'):
+            raise SystemExit(f'Invalid asset name: {name}')
+        target = Path(os.getenv('SPATIAL_INPUTS', OUTPUT / 'inputs')) / name
+        if local_mode:
+            if target.exists():
+                with target.open('rb') as stream:
+                    if file_digest(stream, 'sha256').hexdigest() == digest:
+                        continue
+                raise SystemExit(f'Local input differs from the lock: {target}')
+            target.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            available = subprocess.run(['docker', 'exec', builder.name, 'sha256sum', f'/inputs/{name}'],
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            if available.returncode == 0 and available.stdout.split()[0] == digest:
+                continue
+        with tempfile.TemporaryDirectory(dir=OUTPUT) as tmp:
+            gh('release', 'download', entry['tag'], '--repo', project['repository'],
+               '--pattern', name, '--dir', tmp)
+            path = Path(tmp) / name
+            with path.open('rb') as stream:
+                if file_digest(stream, 'sha256').hexdigest() != digest:
+                    raise SystemExit(f'Input SHA-256 mismatch: {name}')
+            if local_mode:
+                shutil.move(path, target)
+            else:
+                engine.docker('run', '--rm', '--network=none', '--user=0',
+                              *engine.volumes(f'{builder.input_volume}:/inputs'),
+                              *engine.mount(path, '/asset'), builder.tag,
+                              'install', '-m644', '/asset', f'/inputs/{name}')
+
+
+def build(args):
+    if args.local and args.action == 'exec':
+        local(*args.argv)
+        return
+    project = config()
+    repo = project['repository']
+    if args.pinned:
+        args.tag = project['release']['tag']
+    app = Path(project['android']) / 'app/build/outputs/apk/debug/app-debug.apk'
+    builder = engine.Builder(ROOT, repo.split('/')[-1].lower())
+    if args.action == 'stop':
+        engine.stop(builder.name)
+        return
+    if args.action == 'volumes':
+        print(builder.name + '-work', builder.name + '-state', builder.input_volume, sep='\n')
+        return
+    if args.local:
+        run, out, kit = local, OUTPUT, KIT
+    else:
+        builder.start(engine.image())
+        run, out, kit = builder.run, GUEST, Path('/kit')
+    if args.action == 'seed':
+        if args.local:
+            raise SystemExit('seed is for a Docker worktree')
+        builder.seed()
+        return
+    if args.action == 'exec':
+        run(*args.argv)
+        return
+
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    if args.action != 'verify' and not args.prebuilt and not args.tag:
+        inputs(project, builder, args.local)
+    if args.action == 'debug':
+        run('bash', SCRIPT, 'debug', *args.argv)
+        if args.local:
+            shutil.copy2(app, OUTPUT / app.name)
+        else:
+            builder.export('/work/' + app.as_posix(), OUTPUT / app.name)
+        print(OUTPUT / app.name)
+        return
+    if args.action == 'verify':
+        run('bash', SCRIPT, 'verify', OUTPUT / 'snapshot' if args.local else '/source/tmp/sbk/snapshot')
+        return
+
+    artifacts = kit / 'container/artifacts.py'
+    if not args.prebuilt and not args.tag:
+        run('python3', artifacts, 'prepare', out, repo)
+        if not args.local:
+            for name in ('prebuilt.tar.gz', 'prebuilt.json'):
+                builder.export(out / name, OUTPUT / name)
+        if args.action == 'prepare':
+            return
+    with tempfile.TemporaryDirectory(dir=OUTPUT) as tmp:
+        stage = Path(tmp)
+        source = out
+        if args.tag or args.prebuilt:
+            if args.tag:
+                download(repo, args.tag, stage)
+                if args.pinned:
+                    with (stage / 'prebuilt.json').open('rb') as manifest:
+                        if file_digest(manifest, 'sha256').hexdigest() != project['release']['manifest_sha256']:
+                            raise SystemExit(f'The release manifest differs from the lock: {args.tag}')
+                source = stage
+            else:
+                source = args.prebuilt.resolve()
+            if not args.local:
+                if not source.is_relative_to(ROOT):
+                    for name in ('prebuilt.tar.gz', 'prebuilt.json'):
+                        shutil.copyfile(source / name, stage / name)
+                    source = stage
+                source = Path('/source') / source.relative_to(ROOT)
+        run('python3', artifacts, 'snapshot', out, repo, source)
+        if not args.local:
+            builder.export(out / 'snapshot', stage / 'snapshot')
+            if (OUTPUT / 'snapshot').exists():
+                shutil.rmtree(OUTPUT / 'snapshot')
+            (stage / 'snapshot').rename(OUTPUT / 'snapshot')
+    tree = OUTPUT / 'snapshot'
+    print(tree, flush=True)
+    if args.action == 'release':
+        if args.local:
+            subprocess.run(['./gradlew', 'assembleRelease'], cwd=tree, check=True)
+        else:
+            engine.cloud_build(tree)
+        run('bash', SCRIPT, 'verify', tree if args.local else '/source/tmp/sbk/snapshot')
+
+
+def main():
+    if Path(sys.argv[0]).name == 'pico-cli':
+        return engine.device(engine.image(), 'pico', sys.argv[1:])
+    if sys.argv[1:2] in (['pico'], ['adb']):
+        return engine.device(engine.image(), sys.argv[1], sys.argv[2:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--local', action='store_true', help='Run on a provisioned Linux host, without Docker')
+    commands = parser.add_subparsers(required=True, dest='action')
+    commands.add_parser('image', help='Build the pinned base locally')
+    init = commands.add_parser('init', help='Install tools into the shared Docker volumes or a user-owned Linux prefix')
+    init.add_argument('mode', choices=['dev', 'device', 'cloud'], default='dev', nargs='?')
+    commands.add_parser('pico', help='Pass arguments to the container PICO CLI')
+    commands.add_parser('adb', help='Pass arguments to the container Android platform-tools')
+    commands.add_parser('stop-device', help='Stop the dedicated ADB server')
+    commands.add_parser('stop', help='Remove this checkout’s worker, retaining its caches')
+    commands.add_parser('seed', help='Publish a read-only Gradle dependency snapshot')
+    commands.add_parser('volumes', help='Show the work, state and optional private input volumes')
+    for command in ('exec', 'debug'):
+        commands.add_parser(command).add_argument('argv', nargs=argparse.REMAINDER)
+    for action in ('prepare', 'snapshot', 'release', 'verify'):
+        cmd = commands.add_parser(action)
+        if action in ('snapshot', 'release'):
+            group = cmd.add_mutually_exclusive_group()
+            group.add_argument('--prebuilt', type=Path, help='Directory with prebuilt.json and prebuilt.tar.gz')
+            group.add_argument('--tag', help='Download project prebuilt components from this GitHub Release')
+            group.add_argument('--pinned', action='store_true', help='Use the tag and manifest SHA-256 in spatial-build.toml')
+    parser.set_defaults(tag=None, prebuilt=None, pinned=False)
+    args, extra = parser.parse_known_args()
+    if extra:
+        if args.action != 'debug':
+            parser.error(f'Unexpected arguments: {extra}')
+        args.argv = extra + args.argv
+    if args.local:
+        if args.action in ('image', 'stop', 'stop-device', 'seed', 'volumes') or (
+                args.action == 'init' and args.mode == 'device'):
+            parser.error('This command requires Docker.')
+        if args.action != 'snapshot' or not (args.tag or args.prebuilt or args.pinned):
+            local_environment()
+    if args.action == 'image':
+        print(engine.image(build=True))
+    elif args.action == 'init':
+        if args.local:
+            local('bash', KIT / 'local-init.sh', args.mode)
+        else:
+            engine.init(engine.image(), args.mode)
+    elif args.action == 'stop-device':
+        engine.stop(engine.DEVICE)
+    else:
+        build(args)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except subprocess.CalledProcessError as exc:
+        sys.exit(exc.returncode)
