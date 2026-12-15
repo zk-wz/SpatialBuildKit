@@ -6,7 +6,7 @@ LABEL org.opencontainers.image.source="https://github.com/zk-wz/SpatialBuildKit"
 ARG ARCH_DATE=2026/12/14
 RUN --mount=type=cache,target=/var/cache/pacman/pkg,sharing=locked \
     printf 'Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "$ARCH_DATE" > /etc/pacman.d/mirrorlist && \
-    pacman -Syyuu --needed --noconfirm \
+    pacman -Syyuu --needed --noconfirm --disable-download-timeout \
         ca-certificates curl git jq rsync unzip zip zstd openssh \
         jdk17-openjdk rustup cargo-ndk cargo-zigbuild zig \
         cmake ninja meson clang llvm lld aarch64-linux-gnu-gcc aarch64-linux-gnu-glibc \
@@ -29,5 +29,5 @@ RUN rustup toolchain install "$RUST" --profile minimal --component rustfmt --no-
 # Android SDK/NDK and the vendor CLI are installed only on the developer's machine.
 USER builder
 WORKDIR /work
-RUN javac -version && rustc -V && cargo ndk --version && cargo zigbuild --version && \
+RUN javac -version && rustc -V && cargo ndk --version && cargo-zigbuild --version && \
     zig version && cmake --version && node --version && aarch64-linux-gnu-gcc -dumpmachine
