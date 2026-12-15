@@ -1,0 +1,180 @@
+name: Android release snapshot
+on:
+  workflow_call:
+    inputs:
+      components:
+        description: GitHub Release tag (empty uses the repository lock)
+        type: string
+        default: ''
+      publish:
+        description: Fast-forward vibelab after verifying the APK
+        type: boolean
+        default: false
+      rebuild:
+        description: Build native components instead of downloading them
+        type: boolean
+        default: false
+      private_inputs:
+        description: Rebuilding needs a trusted local producer
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - name: Prepare source tree, without exposing repository credentials to Gradle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPONENTS: ${{ inputs.components }}
+          REBUILD: ${{ inputs.rebuild }}
+          PRIVATE_INPUTS: ${{ inputs.private_inputs }}
+          SPATIAL_JOBS: 2
+        run: |
+          set -euo pipefail
+          if [[ $REBUILD == true ]]; then
+            [[ $PRIVATE_INPUTS == false && -z $COMPONENTS ]] || { echo 'Use a local authorized producer and specify its Release tag.' >&2; exit 2; }
+            ./sbk init
+            ./sbk prepare
+            ./sbk --local snapshot --prebuilt tmp/sbk
+          elif [[ -n $COMPONENTS ]]; then
+            ./sbk --local snapshot --tag "$COMPONENTS"
+          else
+            ./sbk --local snapshot --pinned
+          fi
+          tar -C tmp/sbk/snapshot -cf "$RUNNER_TEMP/source.tar" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-source
+          path: ${{ runner.temp }}/source.tar
+          if-no-files-found: error
+          retention-days: 3
+      - if: inputs.rebuild
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: components
+          path: |
+            tmp/sbk/prebuilt.json
+            tmp/sbk/prebuilt.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+  build:
+    needs: snapshot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: android-source
+          path: ${{ runner.temp }}
+      - name: Present only Android 36, Build Tools 35.0.0 and a fresh Gradle home
+        run: |
+          set -euo pipefail
+          for pkg in platforms/android-36 build-tools/35.0.0; do
+            if [[ ! -d "$ANDROID_HOME/$pkg" ]]; then
+              sdkmanager "${pkg/\//;}"
+            fi
+            mkdir -p "$RUNNER_TEMP/sdk/$(dirname "$pkg")"
+            cp -a "$ANDROID_HOME/$pkg" "$RUNNER_TEMP/sdk/$pkg"
+          done
+          cp -a "$ANDROID_HOME/licenses" "$RUNNER_TEMP/sdk/"
+          mkdir snapshot
+          tar -xf "$RUNNER_TEMP/source.tar" -C snapshot
+      - name: Build exactly the standalone VibeLab checkout
+        working-directory: snapshot
+        env:
+          ANDROID_HOME: ${{ runner.temp }}/sdk
+          ANDROID_SDK_ROOT: ${{ runner.temp }}/sdk
+          GRADLE_USER_HOME: ${{ runner.temp }}/gradle
+        run: |
+          unset ANDROID_NDK ANDROID_NDK_ROOT ANDROID_NDK_HOME ANDROID_NDK_LATEST_HOME
+          ./gradlew assembleRelease
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: verifier
+          persist-credentials: false
+      - name: Check APK contents against project inputs
+        run: |
+          set -euo pipefail
+          if ! command -v llvm-readelf >/dev/null; then
+            llvm_dir=$(find /usr/lib/llvm-*/bin -name llvm-readelf -printf '%h\n' | sort -V | tail -1)
+            export PATH="${llvm_dir:?LLVM tools required}:$PATH"
+          fi
+          bash verifier/scripts/spatial-build.sh verify "$PWD/snapshot"
+          sha256sum snapshot/app/build/outputs/apk/release/*.apk | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-apk
+          path: snapshot/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-mapping
+          path: snapshot/app/build/outputs/mapping/release/
+          if-no-files-found: ignore
+          retention-days: 30
+  publish:
+    needs: [snapshot, build]
+    if: (inputs.publish || inputs.rebuild) && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || startsWith(github.ref, 'refs/tags/v'))
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency: vibelab-${{ github.repository }}
+    steps:
+      - if: inputs.rebuild
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: components
+          path: components
+      - name: Publish immutable ingredients only after a verified build
+        if: inputs.rebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "components-$GITHUB_SHA" components/prebuilt.* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --prerelease --latest=false --title "Native inputs $GITHUB_SHA" \
+            --notes "APK inputs verified by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          sha256sum components/prebuilt.* | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: inputs.publish
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: android-source
+          path: ${{ runner.temp }}
+      - name: Append the verified source tree; never submit to PICO
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git init -q -b vibelab snapshot
+          cd snapshot
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          existing=$(git ls-remote --heads origin refs/heads/vibelab)
+          if [[ -n $existing ]]; then
+            git fetch --depth=1 origin refs/heads/vibelab
+            git update-ref HEAD FETCH_HEAD
+            git read-tree HEAD
+          fi
+          tar -xf "$RUNNER_TEMP/source.tar"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add --force --all
+          git diff --cached --quiet || git commit -m "VibeLab snapshot from $GITHUB_SHA"
+          git push origin HEAD:refs/heads/vibelab
+          echo "Manual VibeLab SHA: $(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
