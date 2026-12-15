@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Identical host and container path from release ingredients to a Gradle checkout."""
+import gzip
 from hashlib import file_digest, sha256
 import json
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -49,12 +51,19 @@ def prepare(output, project):
         if fingerprint != producer_digest():
             raise SystemExit('Producer inputs changed during the build')
         name = 'prebuilt.tar.gz'
-        with tarfile.open(Path(stage) / name, 'w:gz', compresslevel=3) as archive:
+        # A fresh checkout has different owners and mtimes. Neither is an input.
+        with gzip.GzipFile(Path(stage) / name, 'wb', compresslevel=3, mtime=0) as stream, \
+                tarfile.open(fileobj=stream, mode='w|') as archive:
             for path in sorted(items.rglob('*')):
-                if path.is_symlink():
+                metadata = path.lstat()
+                if stat.S_ISLNK(metadata.st_mode):
                     raise SystemExit(f'Prebuilt inputs must be portable: {path}')
-                if path.is_file():
-                    archive.add(path, arcname=path.relative_to(items), recursive=False)
+                if stat.S_ISREG(metadata.st_mode):
+                    info = tarfile.TarInfo(path.relative_to(items).as_posix())
+                    info.size = metadata.st_size
+                    info.mode = 0o755 if metadata.st_mode & 0o111 else 0o644
+                    with path.open('rb') as source:
+                        archive.addfile(info, source)
         (Path(stage) / name).replace(output / name)
         record = dict(project=project, sourceCommit=commit, inputs=fingerprint, sha256=checksum(output / name))
         (output / 'prebuilt.json').write_text(json.dumps(record, indent=2) + '\n')

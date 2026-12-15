@@ -26,6 +26,15 @@ def main():
     # Gitlinks belong to the in-container native producer, not to the host checkout.
     entries = git('ls-files', '-z', '--cached', '--others', '--exclude-standard', cwd=SOURCE)
     files = {name for name in entries.split(b'\0') if name and not (SOURCE / os.fsdecode(name)).is_dir()}
+    if (WORK / '.gitmodules').exists() or b'.gitmodules' in files:
+        # read-tree populates the index, not the empty gitlink directories that
+        # a normal checkout creates. Missing directories look like deletions to
+        # the producer's clean-tree check, before the first submodule update.
+        for entry in git('ls-files', '--stage', '-z').split(b'\0'):
+            if entry.startswith(b'160000 '):
+                name = entry.split(b'\t', 1)[1]
+                files.discard(name)
+                (WORK / os.fsdecode(name)).mkdir(parents=True, exist_ok=True)
     if PREVIOUS.exists():
         for name in set(PREVIOUS.read_bytes().split(b'\0')) - files - {b''}:
             path = WORK / os.fsdecode(name)
