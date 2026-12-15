@@ -20,6 +20,18 @@ def main():
         git('init', '-q')
     if (WORK / '.git/HEAD').read_bytes().strip() != head:
         git('fetch', '-q', '--no-tags', '--depth=1', str(SOURCE), head.decode())
+        # The producer replays tracked patches in /work. Discard those generated
+        # checkouts only when their gitlinks change, before replacing .gitmodules.
+        links = {entry.split(b'\t', 1)[1] for entry in git('ls-files', '--stage', '-z').split(b'\0')
+                 if entry.startswith(b'160000 ')}
+        if links:
+            changed = links.intersection(git('diff-index', '--cached', '--name-only', '-z', head).split(b'\0'))
+            for name in sorted(changed):
+                checkout = WORK / os.fsdecode(name)
+                if (checkout / '.git').exists():
+                    git('submodule', 'deinit', '--force', '--', name)
+                if checkout.is_dir():
+                    checkout.rmdir()  # An uninitialized gitlink has no module config.
         git('update-ref', '--no-deref', 'HEAD', head.decode())
         git('read-tree', 'HEAD')
 
