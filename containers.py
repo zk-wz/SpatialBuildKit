@@ -8,7 +8,6 @@ import sys
 
 KIT = Path(__file__).resolve().parent
 SDK = 'spatial-android-sdk'
-DEVICE = 'spatial-adb'
 SEED = os.getenv('SBK_GRADLE_SEED', 'spatial-gradle-seed')
 JDK = 'eclipse-temurin:17-jdk-noble@sha256:1f007816337aa8825999d48a14f2891baee0a52fafe572c17d0b88ddb4163158'
 PLATFORM = ['--platform', 'linux/amd64']
@@ -48,7 +47,7 @@ def image(build=False):
         if pull.returncode == 0:
             return published
         print('GHCR pull unavailable; building the pinned local recipe.', file=sys.stderr)
-    docker('build', *PLATFORM, '--tag', local, KIT)
+    docker('build', *PLATFORM, '--tag', local, KIT, stdout=sys.stderr)
     return local
 
 
@@ -56,12 +55,8 @@ def init(tag, mode):
     args = volumes(f'{SDK}:/opt/android-sdk')
     if mode != 'cloud':
         args += volumes('spatial-android-identity:/identity')
-    if mode == 'device':
-        args += volumes('spatial-pico-cli:/opt/pico')
     docker('run', '--rm', *PLATFORM, '-u', '0', *mount(KIT, '/kit'), *args,
            tag, 'bash', '/kit/container/init.sh', mode)
-    if mode == 'device':
-        data_owner(tag, ['spatial-device:/state'])
 
 
 def data_owner(tag, specs):
@@ -98,28 +93,6 @@ def stop(name):
     if data['State']['Running']:
         docker('stop', '--timeout=15', name)
     docker('rm', name)
-
-
-def device(tag, command, args):
-    shared = [*volumes(f'{SDK}:/opt/android-sdk:ro', 'spatial-pico-cli:/opt/pico:ro',
-                       'spatial-device:/state'), '-e', 'HOME=/state', '-e', 'PICO_HOME=/state/pico/toolbox',
-              '-e', 'JAVA_HOME=/opt/pico/jdk-21.0.13.1',
-              '-e', 'PATH=/state/.local/bin:/opt/pico/jdk-21.0.13.1/bin:/opt/pico/bin:/opt/android-sdk/platform-tools:/usr/bin']
-    device_commands = {'adb', 'app', 'device', 'files', 'log', 'shell', 'capture', 'scene-inspector',
-                       'perf', 'camera', 'interact', 'app-function', 'accessibility', 'url'}
-    if command == 'adb' or (args and args[0] in device_commands):
-        usb = os.getenv('SBK_USB')
-        access = [] if not usb else ['--device', usb, '--group-add', str(Path(usb).stat().st_gid)]
-        live(DEVICE, tag, [*shared, *access], ['adb', '-P', '5037', 'nodaemon', 'server'])
-        shared += ['--network', f'container:{DEVICE}']
-    cwd = Path.cwd()
-    # Only the active project is shared, never the host home, SSH keys or Docker socket.
-    if cwd != Path.home() and cwd.parent != cwd:
-        project = str(cwd) if os.name == 'posix' else '/project'
-        shared += [*mount(cwd, project, writable=True), '-w', project]
-    tty = ['-t'] if sys.stdin.isatty() and sys.stdout.isatty() else []
-    docker('run', '--rm', '--init', '-i', *tty, *PLATFORM, *shared, tag,
-           'pico-cli' if command == 'pico' else 'adb', *args)
 
 
 class Builder:

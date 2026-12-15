@@ -98,6 +98,24 @@ def inputs(project, builder, local_mode):
                               'install', '-m644', '/asset', f'/inputs/{name}')
 
 
+def lock_output(handle):
+    # A release must retain the same snapshot through gradlew and verification.
+    # /state/build.lock covers only a worker invocation, not the shared checkout.
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except PermissionError as error:
+        if os.name != 'nt':
+            raise
+        raise SystemExit(f'Build output in use: {OUTPUT}') from error
+    except BlockingIOError as error:
+        raise SystemExit(f'Build output in use: {OUTPUT}') from error
+
+
 def build(args):
     if args.local and args.action == 'exec':
         local(*args.argv)
@@ -128,7 +146,6 @@ def build(args):
         run(*args.argv)
         return
 
-    OUTPUT.mkdir(parents=True, exist_ok=True)
     if args.action != 'verify' and not args.prebuilt and not args.tag:
         inputs(project, builder, args.local)
     if args.action == 'debug':
@@ -187,19 +204,24 @@ def build(args):
 
 
 def main():
-    if Path(sys.argv[0]).name == 'pico-cli':
-        return engine.device(engine.image(), 'pico', sys.argv[1:])
     if sys.argv[1:2] in (['pico'], ['adb']):
-        return engine.device(engine.image(), sys.argv[1], sys.argv[2:])
+        # Preserve stdio (including MCP and binary adb exec-out) and host file paths.
+        name = 'pico-cli' if sys.argv[1] == 'pico' else os.getenv('ADB_PATH', 'adb')
+        program = shutil.which(name)
+        if not program or Path(program).samefile(__file__):
+            raise SystemExit(f'Install {name} on the host; see SpatialBuildKit device setup.')
+        if os.name == 'nt':
+            return local(program, *sys.argv[2:])
+        os.execv(program, [program, *sys.argv[2:]])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--local', action='store_true', help='Run on a provisioned Linux host, without Docker')
     commands = parser.add_subparsers(required=True, dest='action')
-    commands.add_parser('image', help='Build the pinned base locally')
+    image = commands.add_parser('image', help='Build the pinned base locally')
+    image.add_argument('--print', action='store_true', dest='resolve', help='Resolve and print the worker image without forcing a rebuild')
     init = commands.add_parser('init', help='Install tools into the shared Docker volumes or a user-owned Linux prefix')
-    init.add_argument('mode', choices=['dev', 'device', 'cloud'], default='dev', nargs='?')
-    commands.add_parser('pico', help='Pass arguments to the container PICO CLI')
-    commands.add_parser('adb', help='Pass arguments to the container Android platform-tools')
-    commands.add_parser('stop-device', help='Stop the dedicated ADB server')
+    init.add_argument('mode', choices=['dev', 'cloud'], default='dev', nargs='?')
+    commands.add_parser('pico', help='Run the host PICO CLI')
+    commands.add_parser('adb', help='Run the host ADB, respecting ADB_PATH')
     commands.add_parser('stop', help='Remove this checkout’s worker, retaining its caches')
     commands.add_parser('seed', help='Publish a read-only Gradle dependency snapshot')
     commands.add_parser('volumes', help='Show the work, state and optional private input volumes')
@@ -219,20 +241,23 @@ def main():
             parser.error(f'Unexpected arguments: {extra}')
         args.argv = extra + args.argv
     if args.local:
-        if args.action in ('image', 'stop', 'stop-device', 'seed', 'volumes') or (
-                args.action == 'init' and args.mode == 'device'):
+        if args.action in ('image', 'stop', 'seed', 'volumes', 'adb', 'pico'):
             parser.error('This command requires Docker.')
         if args.action != 'snapshot' or not (args.tag or args.prebuilt or args.pinned):
             local_environment()
     if args.action == 'image':
-        print(engine.image(build=True))
+        print(engine.image(build=not args.resolve))
     elif args.action == 'init':
         if args.local:
             local('bash', KIT / 'local-init.sh', args.mode)
         else:
             engine.init(engine.image(), args.mode)
-    elif args.action == 'stop-device':
-        engine.stop(engine.DEVICE)
+    elif args.action in ('prepare', 'snapshot', 'release', 'verify', 'debug'):
+        OUTPUT.mkdir(parents=True, exist_ok=True)
+        with (OUTPUT / '.build.lock').open('a+b') as lock:
+            lock.seek(0)
+            lock_output(lock)
+            build(args)
     else:
         build(args)
 

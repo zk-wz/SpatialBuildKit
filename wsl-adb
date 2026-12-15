@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Use Windows platform-tools from WSL without sharing an ADB server over TCP."""
+import ntpath
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+
+
+def local_files(args, action, i):
+    # Only translate operands owned by the host. In particular, never rewrite
+    # shell/exec-out arguments or the Android side of a file transfer.
+    if i >= len(args):
+        return []
+    if action in ('install', 'sideload', 'keygen', 'bugreport'):
+        return [len(args) - 1] if not args[-1].startswith('-') else []
+    if action in ('install-multiple', 'install-multi-package'):
+        return [j for j in range(i, len(args)) if args[j].lower().endswith(('.apk', '.apex'))]
+    if action not in ('pull', 'push'):
+        return []
+    while i < len(args) and args[i].startswith('-'):
+        flag = args[i]
+        i += 2 if flag == '-z' else 1
+        if flag == '--':
+            break
+    if action == 'pull':
+        return [len(args) - 1] if i + 1 < len(args) else []
+    return range(i, len(args) - 1)
+
+
+def main(args):
+    client = shutil.which('adb.exe')
+    if not client:
+        sys.exit('Install Windows platform-tools and make adb.exe available on the WSL PATH.')
+    # WSL doesn't forward arbitrary environment variables to Windows programs.
+    if 'ANDROID_SERIAL' in os.environ:
+        os.environ['WSLENV'] = 'ANDROID_SERIAL/w:' + os.getenv('WSLENV', '')
+    command = 0
+    while command < len(args) and args[command].startswith('-'):
+        command += 2 if args[command] in ('-s', '-t', '-H', '-P', '-L', '--one-device') else 1
+    action = args[command] if command < len(args) else ''
+    files = local_files(args, action, command + 1)
+    for i in files:
+        path = args[i]
+        if path != '-' and not (path.startswith('\\\\') or path[1:3] in (':\\', ':/')):
+            args[i] = subprocess.check_output(['wslpath', '-aw', '--', path], text=True).rstrip('\n')
+    # Windows platform-tools 37.0.1 can truncate a non-ASCII basename when
+    # inferring it for a directory push. Explicit remote names are lossless.
+    if action == 'push' and any(not args[i].isascii() for i in files):
+        remote = args[-1]
+        probe = [client, *args[:command], 'shell', 'test -d ' + shlex.quote(remote)]
+        if subprocess.run(probe).returncode == 0:
+            for i in files:
+                name = ntpath.basename(ntpath.normpath(args[i]))
+                result = subprocess.run([client, *args[:files[0]], args[i], remote.rstrip('/') + '/' + name])
+                if result.returncode:
+                    sys.exit(result.returncode)
+            return
+    os.execv(client, [client, *args])
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

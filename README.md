@@ -15,30 +15,30 @@ x86-64 Linux 构建 PICO Spatial Android 应用。一个[公开 GHCR 镜像](htt
 ./sbk stop                    # 释放该 worker 和后台进程，不删卷
 ```
 
-`image.lock` 固定 GHCR 内容摘要，可匿名拉取。离线已有同配方本地镜像时复用；可用 `./sbk image` 在本地构建，或显式设置 `SBK_IMAGE`。镜像使用固定的 Arch 存档，包含 JDK 17、Rust、Zig、C/C++ 交叉工具、CMake、Meson 和 Node。Google SDK、NDK、设备工具及业务数据都不发布到镜像。`SPATIAL_JOBS` 默认 4；更改 worker 参数或更新镜像后先 `./sbk stop`。
+`image.lock` 固定 GHCR 内容摘要，可匿名拉取。离线已有同配方本地镜像时复用；可用 `./sbk image` 在本地构建，`./sbk image --print` 解析可用镜像名，或显式设置 `SBK_IMAGE`。镜像使用固定的 Arch 存档，包含 JDK 17、Rust、Zig、C/C++ 交叉工具、CMake 和 Meson。Google SDK、NDK、设备工具及业务数据都不发布到镜像。`SPATIAL_JOBS` 默认 4；更改 worker 参数或更新镜像后先 `./sbk stop`。
 
 | 范围 | Docker 持久数据 |
 | --- | --- |
-| 多项目共享 | `spatial-android-sdk`：SDK 36、Build Tools 35.0.0 / 36.1.0、NDK 30.0.16248370、platform-tools；工作容器只读。`spatial-android-identity` 只存本机 Debug 签名，删除会影响覆盖安装。 |
+| 多项目共享 | `spatial-android-sdk`：SDK 36、Build Tools 35.0.0 / 36.1.0、NDK 30.0.16248370；工作容器只读。`spatial-android-identity` 只存本机 Debug 签名，删除会影响覆盖安装。 |
 | 依赖 | `spatial-gradle-dists`、`spatial-crates` 复用下载；`spatial-gradle-seed` 仅首次写入，之后只读。可设置 `SBK_GRADLE_SEED` 换新卷，不在运行中改种子。 |
 | 每份检出 | `sbk-<项目>-<路径散列>-work` 保存源码镜像、子模块和原生产物，`-state` 保存各自可写的 Gradle 用户目录、Cargo 配置和输出。源码只读挂载；只同步 Git 跟踪文件及未忽略新文件。忽略的凭据不参与构建。 |
 | 每个项目 | `spatial-<项目小写名>-inputs` 只读挂载为 `/inputs`。按应用说明提供受限输入；公开或仓库内可下载项走 `[[asset]]` 及 SHA-256。 |
-| 设备 | `spatial-device` 保存 ADB 授权和 PICO 用户数据，`spatial-pico-cli` 保存独立 CLI 和它的 Java 21，不改变构建 JVM。 |
 
 只清理可复现的单个工作区时，先查 `volumes`，执行 `stop`，确认后仅删对应 `-work` / `-state`。不要对开发机执行全局 prune。源码修改在下一次命令时同步；`exec` 内改源码不回写宿主。交付物在应用的 `tmp/sbk/`，再次生成会替换同名输出。
 
 ## 设备
 
+调试工具在宿主运行，不需要 Docker。使用 Node.js 20+、`npm install -g @picoxr/pico-cli` 和 [Platform Tools](https://developer.android.com/tools/releases/platform-tools)。让 `adb` 在 PATH 中可用，也可以通过 `ADB_PATH` 为两个命令选择同一个客户端。使用旧版设备卷的工作站先迁移 ADB 密钥和 PICO 用户资料，移除指向旧 `sbk` 的 `pico-cli` 链接。不要删除签名卷。
+
 ```sh
-./sbk init device
 ./sbk pico device list --format json
 ./sbk adb devices -l
-./sbk adb connect IP:PORT     # 使用头显已授权的无线调试地址
-./sbk adb install -r tmp/sbk/app-debug.apk
-./sbk stop-device
+./sbk pico app install tmp/sbk/app-debug.apk --replace --device SERIAL
 ```
 
-`pico` 和 `adb` 使用同一容器网络中的 ADB server，不发布 5037 端口。USB 必须先对 Linux 可见，按需设置 `SBK_USB=/dev/bus/usb/BBB/DDD`，更换设备后先 `stop-device`。设备命令会把当前项目读写挂载给工具，捕获和安装请使用项目下的文件。不要直接卸载签名不匹配的应用。知识服务可以用 `./sbk pico knowledge pull 6.3`、`./sbk pico knowledge use 6.3 --user` 准备，MCP stdio 命令为绝对路径 `sbk` 加参数 `pico knowledge:server`。
+Linux 由系统 ADB 监听热插拔。WSL2 可用已附加给 Linux 的 USB，或让 Windows 持有 USB：Windows 上安装 Platform Tools，将 `adb.exe` 放在 WSL PATH（禁用 PATH 继承时可单独为该程序建链接），然后把本仓的 `wsl-adb` 安装为 WSL 的 `adb` 命令。只选择一种方式。后者直接调用 Windows SDK 的客户端，不启动 Linux 服务，不改网络或防火墙。安装、推送、拉取时仅转换本机文件名，设备路径和 shell 参数原样传递。插拔、换端口无需指定总线号或重启容器；多台设备用序列号区分。设备首次授权需在头显确认，不要卸载签名不匹配的应用。
+
+知识服务仍由宿主 PICO CLI 提供，MCP stdio 命令为 `pico-cli knowledge:server`。
 
 ## Linux 自部署（无 Docker、无 pacman）
 
@@ -73,6 +73,7 @@ sudo apt-get install openjdk-17-jdk-headless ca-certificates git curl xz-utils u
 ```sh
 ./sbk prepare                         # 从已提交输入生产 tmp/sbk/prebuilt.{json,tar.gz}
 ./sbk release --prebuilt tmp/sbk      # 隔离 JDK 17、空缓存、无 NDK 的打包及验包
+# 同一份检出的构建命令顺序执行；本地和 Docker 同时写 tmp/sbk 时，后启动的命令会拒绝覆盖。
 ./sbk snapshot --pinned               # 从 GitHub Release 下载并校验组件，生成 tmp/sbk/snapshot
 ./sbk release --tag components-SHA    # 显式验证另一批组件
 ```
