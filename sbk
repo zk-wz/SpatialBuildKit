@@ -29,13 +29,15 @@ def gh(*args):
 def download(repo, tag, dest):
     # The release API digest is independent of the adjacent provenance manifest.
     release = json.loads(gh('api', f'repos/{repo}/releases/tags/{quote(tag, safe="")}'))
-    for name in ('prebuilt.json', 'prebuilt.tar.gz'):
-        item = next((a for a in release['assets'] if a['name'] == name), None)
-        if not item or not item.get('digest'):
+    digests = {asset['name']: asset.get('digest') for asset in release['assets']}
+    names = ('prebuilt.json', 'prebuilt.tar.gz')
+    for name in names:
+        if not digests.get(name):
             raise SystemExit(f'Missing GitHub Release asset or digest: {repo}@{tag}/{name}')
-        gh('release', 'download', tag, '--repo', repo, '--pattern', name, '--dir', dest)
+    gh('release', 'download', tag, '--repo', repo, '--dir', dest, *[f'--pattern={name}' for name in names])
+    for name in names:
         with (dest / name).open('rb') as data:
-            if 'sha256:' + file_digest(data, 'sha256').hexdigest() != item['digest']:
+            if 'sha256:' + file_digest(data, 'sha256').hexdigest() != digests[name]:
                 raise SystemExit(f'GitHub Release SHA-256 mismatch: {name}')
 
 

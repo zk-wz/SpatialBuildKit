@@ -3,7 +3,7 @@ on:
   workflow_call:
     inputs:
       components:
-        description: GitHub Release tag (empty uses the repository lock)
+        description: Explicit component Release tag (otherwise match inputs; private producers use the lock)
         type: string
         default: ''
       publish:
@@ -24,23 +24,65 @@ jobs:
   snapshot:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    outputs:
+      rebuild: ${{ steps.prepare.outputs.rebuild }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          submodules: false
-          lfs: false
-      - name: Prepare source tree, without exposing repository credentials to Gradle
+          fetch-depth: ${{ (inputs.private_inputs || inputs.components || inputs.rebuild) && 1 || 0 }}
+          filter: blob:none
+      - name: Match component inputs against merged releases
+        id: select
+        if: ${{ !inputs.private_inputs && !inputs.components && !inputs.rebuild }}
         env:
           GH_TOKEN: ${{ github.token }}
-          COMPONENTS: ${{ inputs.components }}
-          REBUILD: ${{ inputs.rebuild }}
+        shell: python
+        run: |
+          import os, re, subprocess, tomllib
+          from pathlib import Path
+
+          # Choose a candidate only. Snapshot still verifies the manifest, inputs and archive.
+          config = tomllib.loads(Path('spatial-build.toml').read_text())
+          pinned = config['release']['tag']
+          tags = subprocess.check_output(['git', 'tag', '--merged', 'HEAD', '--sort=-creatordate',
+                                          '--list', 'components-*'], text=True).splitlines()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              for tag in sorted(tags, key=lambda t: t != pinned):
+                  if not re.fullmatch(r'components-[0-9a-f]{40}', tag):
+                      continue
+                  diff = subprocess.run(['git', 'diff', '--quiet', '--no-renames', tag, 'HEAD',
+                                         '--', *config['producer_inputs']])
+                  if diff.returncode == 1:
+                      continue
+                  diff.check_returncode()
+                  # A partial clone may need just the older TOML blob from a private repo.
+                  previous = subprocess.check_output(['git', '-c', 'credential.helper=!gh auth git-credential',
+                                                      'show', f'{tag}:spatial-build.toml'], text=True)
+                  old = tomllib.loads(previous)
+                  if any(old.get(k) != config.get(k) for k in ('asset', 'producer_inputs')):
+                      continue
+                  print(f'Reusing {tag}')
+                  if tag != pinned:
+                      print(f'tag={tag}', file=out)
+                  break
+              else:
+                  print('No matching component release; building from source')
+                  print('rebuild=true', file=out)
+      - name: Prepare source tree, without exposing repository credentials to Gradle
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPONENTS: ${{ inputs.components || steps.select.outputs.tag }}
+          REBUILD: ${{ inputs.rebuild || steps.select.outputs.rebuild == 'true' }}
           PRIVATE_INPUTS: ${{ inputs.private_inputs }}
           SPATIAL_JOBS: 2
         run: |
           set -euo pipefail
+          echo "rebuild=$REBUILD" >> "$GITHUB_OUTPUT"
           if [[ $REBUILD == true ]]; then
-            [[ $PRIVATE_INPUTS == false && -z $COMPONENTS ]] || { echo 'Use a local authorized producer and specify its Release tag.' >&2; exit 2; }
+            [[ $PRIVATE_INPUTS == false ]] || { echo 'Use a local authorized producer and specify its Release tag.' >&2; exit 2; }
+            [[ -z $COMPONENTS ]] || { echo 'Choose either components or rebuild, not both.' >&2; exit 2; }
             ./sbk init
             ./sbk prepare
             ./sbk --local snapshot --prebuilt tmp/sbk
@@ -56,7 +98,7 @@ jobs:
           path: ${{ runner.temp }}/source.tar
           if-no-files-found: error
           retention-days: 3
-      - if: inputs.rebuild
+      - if: steps.prepare.outputs.rebuild == 'true' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: components
@@ -128,20 +170,20 @@ jobs:
           retention-days: 30
   publish:
     needs: [snapshot, build]
-    if: (inputs.publish || inputs.rebuild) && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || startsWith(github.ref, 'refs/tags/v'))
+    if: (inputs.publish || needs.snapshot.outputs.rebuild == 'true') && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || startsWith(github.ref, 'refs/tags/v'))
     permissions:
       contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency: vibelab-${{ github.repository }}
     steps:
-      - if: inputs.rebuild
+      - if: needs.snapshot.outputs.rebuild == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: components
           path: components
       - name: Publish immutable ingredients only after a verified build
-        if: inputs.rebuild
+        if: needs.snapshot.outputs.rebuild == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

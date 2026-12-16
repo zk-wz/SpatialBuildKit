@@ -1,57 +1,86 @@
 # SpatialBuildKit
 
-x86-64 Linux 构建 PICO Spatial Android 应用。一个[公开 GHCR 镜像](https://github.com/zk-wz/SpatialBuildKit/pkgs/container/spatialbuildkit)，每份应用检出一个按需启动的工作容器。应用只提交自己的生产、快照和验包规则。构建不需要 IDE、图形桌面、宿主 Android 环境、Windows 服务或头显。
+用同一套命令构建 PICO Spatial Android 应用。**在应用仓库根目录运行 `./sbk`，不用单独克隆本仓库。** 应用会按 `spatial-build.toml` 下载指定版本的工具。
 
-## 日常使用
+## 从源码生成调试 APK
 
-在接入本工具的**应用仓库根**执行。宿主需要 Git、Python 3.11.4+、支持 `volume-subpath` 的 Docker Engine（Linux amd64 容器）。下载私有组件还需要有对应仓库读取权限的 `gh`。原生 Windows 可以用 `python sbk` 代替 `./sbk`，建议 `git -c core.autocrlf=false clone …`；仅 Linux / WSL2 经过实测。不要在不可信项目中挂入私有组件或设备凭据。
+宿主机准备 Git、Python 3.11.4+ 和 Docker（Linux amd64 容器，支持 `volume-subpath`）。不需要 Android Studio、宿主 SDK 或头显。需要从 GitHub 下载附件时，先用有应用仓库读取权限的 `gh` 登录。
 
 ```sh
-./sbk init                    # 仅构建；需要接受 Google Android SDK 条款
-./sbk debug                   # tmp/sbk/app-debug.apk；可追加 Gradle 参数
-./sbk exec bash -c 'rustc -V; java -version'
-./sbk seed                    # 可选：首次成功构建后固定共享 Gradle 只读依赖集
-./sbk volumes                 # 查看该工作副本的卷名
-./sbk stop                    # 释放该 worker 和后台进程，不删卷
+./sbk init    # 首次安装共享 Android SDK / NDK，需要接受 Google SDK 条款
+./sbk debug   # 日常开发；产物为 tmp/sbk/app-debug.apk
 ```
 
-`image.lock` 固定 GHCR 内容摘要，可匿名拉取。离线已有同配方本地镜像时复用；可用 `./sbk image` 在本地构建，`./sbk image --print` 解析可用镜像名，或显式设置 `SBK_IMAGE`。镜像使用固定的 Arch 存档，包含 JDK 17、Rust、Zig、C/C++ 交叉工具、CMake 和 Meson。Google SDK、NDK、设备工具及业务数据都不发布到镜像。`SPATIAL_JOBS` 默认 4；更改 worker 参数或更新镜像后先 `./sbk stop`。
+应用有自己的输入要求：SpatialStudio 会下载锁定的 ARM sysroot；SpatialAnimator 从源码编译 MMD；bs4pico 需要先按应用说明提供授权的 Unity 输入。**只想用现成组件打 Release，不必准备这些原始输入。**
 
-| 范围 | Docker 持久数据 |
+## 我该用哪条命令？
+
+| 目标 | 在应用仓库执行 | 得到什么 |
+| --- | --- | --- |
+| 日常调试 | `./sbk debug`，可追加 Gradle 参数 | Debug APK |
+| 只导出独立 Android 工程 | `./sbk --local snapshot --pinned` | `tmp/sbk/snapshot/`，Linux 上不需要 Docker 或 SDK |
+| 用锁定组件验证 Release | `./sbk init cloud` 后 `./sbk release --pinned` | 隔离编译并验包；APK 在快照的 `app/build/outputs/apk/release/` |
+| 改了原生代码，自己验证整条链 | `./sbk init` 后 `./sbk release` | 从源码生产组件、导出、编译并验包 |
+| 连头显 | `./sbk adb devices -l` | 使用[宿主机的设备工具](#设备)，不走容器 |
+
+`init` 只需在准备相应环境时执行。`--local` 是**不用 Docker**，放在子命令前；`--pinned` 是**用应用锁定的组件**，不代表最新版。再次生成会替换 `tmp/sbk/` 中的同名输出，同一工作区不要同时跑两个构建。
+
+## GitHub Actions
+
+应用推送代码后，[共享工作流](.github/workflows/android.yml)先生成独立源码，再在干净环境用 JDK 17、SDK 36、Build Tools 35.0.0 执行 `./gradlew assembleRelease`，最后按应用规则验包。**复用的是组件，每次仍用本次源码生成 APK。**
+
+| 场景 | Actions 怎么做 |
 | --- | --- |
-| 多项目共享 | `spatial-android-sdk`：SDK 36、Build Tools 35.0.0 / 36.1.0、NDK 30.0.16248370；工作容器只读。`spatial-android-identity` 只存本机 Debug 签名，删除会影响覆盖安装。 |
-| 依赖 | `spatial-gradle-dists`、`spatial-crates` 复用下载；`spatial-gradle-seed` 仅首次写入，之后只读。可设置 `SBK_GRADLE_SEED` 换新卷，不在运行中改种子。 |
-| 每份检出 | `sbk-<项目>-<路径散列>-work` 保存源码镜像、子模块和原生产物，`-state` 保存各自可写的 Gradle 用户目录、Cargo 配置和输出。源码只读挂载；只同步 Git 跟踪文件及未忽略新文件。忽略的凭据不参与构建。 |
-| 每个项目 | `spatial-<项目小写名>-inputs` 只读挂载为 `/inputs`。按应用说明提供受限输入；公开或仓库内可下载项走 `[[asset]]` 及 SHA-256。 |
+| SpatialStudio、SpatialAnimator，不填参数 | 优先锁定组件，其次查当前提交历史中输入相同的 `components-<提交号>`。都不匹配就从源码重建。 |
+| bs4pico（`private_inputs: true`） | 只用锁定或明确指定的组件。输入变化时在授权机器上生产，不把 Unity 原件交给 Actions。 |
+| 手动填 `components` 或勾选 `rebuild` | 二选一：只用指定 GitHub Release，或强制重建。私有输入项目不能在云端重建。 |
 
-只清理可复现的单个工作区时，先查 `volumes`，执行 `stop`，确认后仅删对应 `-work` / `-state`。不要对开发机执行全局 prune。源码修改在下一次命令时同步；`exec` 内改源码不回写宿主。交付物在应用的 `tmp/sbk/`，再次生成会替换同名输出。
+看本次提交的 `snapshot` 日志：`Snapshot: … (prebuilt from …)` 是组件来源。`build` 通过才算验包成功。重建并通过后，默认分支或 `v*` 标签才会在**应用仓库**保存组件预发布；PR 不发布。普通推送不动 `vibelab`，不上传 GitCode，也不送审。应用推送 `v*` 标签或在默认分支手动勾选 `publish` 时，才快进 `vibelab` 并输出供手动提交的 SHA。
+
+### 组件不匹配怎么办？
+
+`The prebuilt components do not match the current producer inputs` 表示所选组件和当前源码、生成规则或输入资产不一致。先看应用 `spatial-build.toml` 的 `producer_inputs` 和 `[[asset]]`，不要删除校验或改摘要。普通 CI 留空自动选择；本地和私有输入项目按以下方式选：
+
+- 已有匹配的 GitHub Release：把 `--pinned` 换成 `--tag "components-$SHA"`，`SHA` 为生产组件的完整提交号。
+- 需要自己生产：提交相关输入后执行 `./sbk prepare`，再用 `./sbk release --prebuilt tmp/sbk` 验包。需要共享时，只向有相应权限的应用仓库发布配套的 `prebuilt.json` 和 `prebuilt.tar.gz`。要固定为新基线，再更新 `[release]` 的 `tag` 和 `manifest_sha256`。
+- 附件缺失、无权访问或摘要不同：先核对仓库、标签、两个附件和 `gh` 权限。这类错误不会触发静默换包。
 
 ## 设备
 
-调试工具在宿主运行，不需要 Docker。使用 Node.js 20+、`npm install -g @picoxr/pico-cli` 和 [Platform Tools](https://developer.android.com/tools/releases/platform-tools)。让 `adb` 在 PATH 中可用，也可以通过 `ADB_PATH` 为两个命令选择同一个客户端。使用旧版设备卷的工作站先迁移 ADB 密钥和 PICO 用户资料，移除指向旧 `sbk` 的 `pico-cli` 链接。不要删除签名卷。
+安装 [Platform Tools](https://developer.android.com/tools/releases/platform-tools)；需要 PICO CLI 时另装 Node.js 20+ 和 `npm install -g @picoxr/pico-cli`。`adb` 放入 PATH，或用 `ADB_PATH` 指定客户端。首次连接需在头显授权。
 
 ```sh
 ./sbk pico device list --format json
-./sbk adb devices -l
 ./sbk pico app install tmp/sbk/app-debug.apk --replace --device SERIAL
 ```
 
-Linux 由系统 ADB 监听热插拔。WSL2 可用已附加给 Linux 的 USB，或让 Windows 持有 USB：Windows 上安装 Platform Tools，将 `adb.exe` 放在 WSL PATH（禁用 PATH 继承时可单独为该程序建链接），然后把本仓的 `wsl-adb` 安装为 WSL 的 `adb` 命令。只选择一种方式。后者直接调用 Windows SDK 的客户端，不启动 Linux 服务，不改网络或防火墙。安装、推送、拉取时仅转换本机文件名，设备路径和 shell 参数原样传递。插拔、换端口无需指定总线号或重启容器；多台设备用序列号区分。设备首次授权需在头显确认，不要卸载签名不匹配的应用。
+WSL2 只选一种 USB 归属。Linux 持有 USB 时用 Linux ADB；Windows 持有时，让 WSL 能找到 `adb.exe`，将 [wsl-adb](wsl-adb) 作为 WSL 的 `adb`。后者只转换安装、推送和拉取的宿主路径，不启动第二个 ADB 服务。不要因签名不符卸载已有应用。
 
-知识服务仍由宿主 PICO CLI 提供，MCP stdio 命令为 `pico-cli knowledge:server`。
+## 按需配置
 
-## Linux 自部署（无 Docker、无 pacman）
+<details>
+<summary>容器、缓存和清理</summary>
 
-若只需正式版，自部署与 VibeLab 使用同一份源码。快照分发后只需 JDK 17、SDK 36、Build Tools 35.0.0、公开 Gradle/Maven 网络和标准 shell。没有 SDK 时，`./sbk --local init cloud` 可在用户目录安装；不需要 Rust、NDK、Git 子模块或额外安装脚本。额外的 Studio 验包需要 `llvm-readelf`，不在 APK 构建任务内。
+源码只读挂载，Git 跟踪文件和未忽略的新文件同步到工作卷。`./sbk exec bash -c 'java -version'` 在工作容器执行，改动不回写宿主。不要在不可信的项目中挂载私有输入。
 
-```sh
-./sbk --local snapshot --pinned       # 只取组件并生成快照：Git、gh、Python 和 Bash 即可
-./sbk --local release --pinned        # 生成、编译并验包，复用本机 Gradle 目录
-# 或直接在交给平台的独立工程根：
-cd tmp/sbk/snapshot && ./gradlew assembleRelease
-```
+| 范围 | 持久数据 |
+| --- | --- |
+| 每份检出 | `-work` 是源码镜像、子模块和原生产物；`-state` 是 Gradle、Cargo 配置和输出。 |
+| 每个应用 | `spatial-<项目小写名>-inputs` 只读挂载到 `/inputs`。 |
+| 跨项目 | `spatial-android-sdk`、`spatial-gradle-dists`、`spatial-crates` 存工具和依赖。**保留 `spatial-android-identity`，其中的 Debug 签名决定能否覆盖安装。** |
 
-需要从原生源码开发时先装系统依赖。Ubuntu 24.04 x86-64 示例（已有 JDK 17 时可省去 JDK 包）：
+`./sbk volumes` 查看本检出的卷名。`./sbk stop` 只删工作容器，保留卷；更换镜像或修改 `SPATIAL_JOBS`（默认 4）后先执行它。清理时只删确认可重建的本检出 `-work` / `-state`，不用全局 prune。首次构建成功后可用 `./sbk seed` 生成只读依赖集，换新集用 `SBK_GRADLE_SEED` 指定新卷。
+
+`image.lock` 固定[公开 GHCR 镜像](https://github.com/zk-wz/SpatialBuildKit/pkgs/container/spatialbuildkit)的摘要。可复用同配方的本地镜像，拉取失败时按 [Dockerfile](Dockerfile) 构建。`./sbk image --print` 解析镜像名，`./sbk image` 本地构建，`SBK_IMAGE` 显式选择镜像。
+
+</details>
+
+<details>
+<summary>Linux 无 Docker 构建与 Windows 宿主</summary>
+
+仅编译已有快照：在独立工程根用 JDK 17、SDK 36、Build Tools 35.0.0 和 Gradle/Maven 网络运行 `./gradlew assembleRelease`。不需要 NDK 或 Rust。可在应用仓库用 `./sbk --local init cloud` 准备 Android 工具，`./sbk --local release --pinned` 会额外验包（SpatialStudio 需要 `llvm-readelf`）。
+
+从原生源码开发：Ubuntu 24.04 x86-64 示例。`--local init` 安装开发工具，包括 Build Tools 36.1.0 和 NDK 30.0.16248370，不运行系统包管理器，不改 shell 配置。
 
 ```sh
 sudo apt-get install openjdk-17-jdk-headless ca-certificates git curl xz-utils unzip zip zstd \
@@ -64,22 +93,19 @@ sudo apt-get install openjdk-17-jdk-headless ca-certificates git curl xz-utils u
 ./sbk --local debug
 ```
 
-`--local init` 不修改 shell 启动文件，不执行系统包管理器。默认路径 `~/.local/share/spatialbuildkit`，设置 `SBK_LOCAL_HOME` 可整体搬到指定的空目录。已有 `ANDROID_HOME`、`ANDROID_NDK_HOME`、`CARGO_HOME`、`RUSTUP_HOME` 优先；需要补装时应当可写。私有输入目录用 `SPATIAL_INPUTS`。单独的 rootfs 生产、模拟器和应用商店后台不属于 Android 构建依赖。
+默认目录 `~/.local/share/spatialbuildkit`，可用 `SBK_LOCAL_HOME` 指定。已有 `ANDROID_HOME`、`ANDROID_NDK_HOME`、`CARGO_HOME`、`RUSTUP_HOME` 优先。私有输入目录用 `SPATIAL_INPUTS`。
 
-## 预制组件、CI 和 VibeLab
+Linux / WSL2 已实测。原生 Windows 可用 `python sbk` 调用 Docker 模式，建议克隆时设 `-c core.autocrlf=false`。
 
-应用在 `spatial-build.toml` 固定 `kit`（本仓完整提交）、`repository`、`android`、`producer_inputs` 和 `[release]` 的 `tag` / `manifest_sha256`。应用的 `scripts/spatial-build.sh` 负责 `debug`、`prepare <新目录>`、`snapshot <预制目录> <新目录>` 和 `verify <已构建快照>`。生产端只打包应用允许的输入，不打包开发目录。`producer_inputs` 使用 Git pathspec；原生代码、生成器、版本锁和 gitlink 变更会阻断旧组件复用。
+</details>
 
-```sh
-./sbk prepare                         # 从已提交输入生产 tmp/sbk/prebuilt.{json,tar.gz}
-./sbk release --prebuilt tmp/sbk      # 隔离 JDK 17、空缓存、无 NDK 的打包及验包
-# 同一份检出的构建命令顺序执行；本地和 Docker 同时写 tmp/sbk 时，后启动的命令会拒绝覆盖。
-./sbk snapshot --pinned               # 从 GitHub Release 下载并校验组件，生成 tmp/sbk/snapshot
-./sbk release --tag components-SHA    # 显式验证另一批组件
-```
+<details>
+<summary>接入应用或升级构建工具</summary>
 
-生产端把通过验包的两个 `prebuilt` 文件一起上传到对应**应用仓库**的独立 GitHub Release，记录生产 SHA，更新应用锁和 CI 引用。`--pinned` 同时校验 GitHub 资产摘要、清单锁、工程和输入指纹；`--tag` 是显式选择，仍验证资产与输入。没有预制参数时 `snapshot` / `release` 会先从源码生产。不得将受限原始输入发布到本仓。
+应用根保留 `sbk` 引导器和 `spatial-build.toml`。升级时同步修改 `kit` 与 Actions 的 `uses: zk-wz/SpatialBuildKit/.github/workflows/android.yml@…`，两处使用同一个完整提交号。`repository` 指向应用仓库，`android` 指向 Android 工程；`producer_inputs` 用 Git pathspec 声明影响组件的源码、工具、版本锁和 gitlink，不要漏掉实际打包的文件。
 
-应用的 Actions 使用固定 SHA 调用 [android.yml](.github/workflows/android.yml)。普通提交只生成快照、独立编译和验包。启用 `rebuild` 时先编原生组件，验包后在应用仓库建立 `components-<开发 SHA>`；`private_inputs` 项目必须从已授权的生产机提供预制组件。应用选择稳定标签或手动 `publish` 后，只将验过的源码树快进到该应用的 `vibelab` 分支；从 Actions 摘要取得 40 位提交 ID。不会替用户提交 PICO 审核或签名。APK、mapping 和凭据均不进入源码分支。
+应用的 `scripts/spatial-build.sh` 实现 `debug`、`prepare <新目录>`、`snapshot <预制目录> <新目录>` 和 `verify <已构建快照>`。APK、签名和原始授权输入不进快照。
 
-本仓 [image.yml](.github/workflows/image.yml) 在镜像配方变动或 `image-v*` 标签时通过 `GITHUB_TOKEN` 发布 GHCR。维护者应将包可见性设为公开，核对匿名拉取后更新 `image.lock`；应用升级时把引导器和工作流的 kit SHA 一起更新。
+[镜像工作流](.github/workflows/image.yml)只在配方相关改动、`image-v*` 标签或手动触发时构建。维护者确认 GHCR 包可匿名拉取后再更新 `image.lock`。镜像不包含 Google SDK、NDK、设备工具或应用数据。
+
+</details>
