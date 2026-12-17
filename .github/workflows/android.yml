@@ -51,11 +51,13 @@ jobs:
               for tag in sorted(tags, key=lambda t: t != pinned):
                   if not re.fullmatch(r'components-[0-9a-f]{40}', tag):
                       continue
-                  diff = subprocess.run(['git', 'diff', '--quiet', '--no-renames', tag, 'HEAD',
-                                         '--', *config['producer_inputs']])
-                  if diff.returncode == 1:
+                  # With blob:none, diff --quiet may try to fetch historical producer files.
+                  # Compare tree entries only; a failed comparison must not count as a mismatch.
+                  changed = subprocess.check_output(['git', 'diff-tree', '-r', '--no-renames',
+                                                     '--name-only', '--no-commit-id', tag, 'HEAD',
+                                                     '--', *config['producer_inputs']])
+                  if changed:
                       continue
-                  diff.check_returncode()
                   # A partial clone may need just the older TOML blob from a private repo.
                   previous = subprocess.check_output(['git', '-c', 'credential.helper=!gh auth git-credential',
                                                       'show', f'{tag}:spatial-build.toml'], text=True)
